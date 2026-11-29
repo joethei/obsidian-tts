@@ -15,9 +15,12 @@ export class SpeechSynthesis implements TTSService {
 		this.plugin = plugin;
 	}
 
+	/**
+	 * Always cancels, even when nothing seems to be playing, so Stop also gets a stuck engine going again.
+	 */
 	stop(): void {
-		if (!this.isSpeaking()) return;
-		window.speechSynthesis.cancel();
+		this.reset();
+		this.plugin.updateStatusbar();
 	}
 
 	pause(): void {
@@ -30,12 +33,37 @@ export class SpeechSynthesis implements TTSService {
 		window.speechSynthesis.resume();
 	}
 
+	/**
+	 * Based on the utterances this plugin started, not on `speechSynthesis.speaking`.
+	 * WebKit on iOS can report `speaking` or `paused` forever after an interruption (locking the phone, switching apps),
+	 * which made every later note wait behind an utterance that never ends.
+	 */
 	isSpeaking(): boolean {
-		return window.speechSynthesis.speaking;
+		const engine = window.speechSynthesis;
+		//WebKit can also drop utterances without firing onend, then the engine is idle but they are still in the set.
+		if (this.utterances.size > 0 && !engine.speaking && !engine.pending && !engine.paused) {
+			this.utterances.clear();
+			this.current = null;
+		}
+		return this.utterances.size > 0;
 	}
 
 	isPaused(): boolean {
-		return window.speechSynthesis.paused;
+		return this.isSpeaking() && window.speechSynthesis.paused;
+	}
+
+	/**
+	 * Cancels everything the engine still has and makes sure it is not left paused,
+	 * a paused engine does not play utterances spoken after a cancel.
+	 */
+	private reset(): void {
+		const engine = window.speechSynthesis;
+		this.utterances.clear();
+		this.current = null;
+		engine.cancel();
+		if (engine.paused) {
+			engine.resume();
+		}
 	}
 
 	isConfigured(): boolean {
@@ -80,6 +108,8 @@ export class SpeechSynthesis implements TTSService {
 		msg.pitch = this.plugin.settings.pitch;
 		msg.voice = voice;
 		msg.onstart = () => {
+			//add it again in case isSpeaking() dropped it while the engine had not reported it yet.
+			this.utterances.add(msg);
 			this.current = {utterance: msg, text, position: offset};
 			this.plugin.updateStatusbar();
 		};
@@ -97,6 +127,13 @@ export class SpeechSynthesis implements TTSService {
 		};
 		msg.onend = finished;
 		msg.onerror = finished;
+		//the engine thinks it is busy, but none of it is ours: it is stuck from an earlier interruption.
+		if (!this.isSpeaking()) {
+			const engine = window.speechSynthesis;
+			if (engine.speaking || engine.pending || engine.paused) {
+				this.reset();
+			}
+		}
 		this.utterances.add(msg);
 		window.speechSynthesis.speak(msg);
 		return msg;
@@ -118,7 +155,7 @@ export class SpeechSynthesis implements TTSService {
 		while (index > 0 && !/\s/.test(text.charAt(index - 1))) {
 			index--;
 		}
-		window.speechSynthesis.cancel();
+		this.reset();
 		const msg = this.speak(text, utterance.voice, index);
 		//set it right away so the cancelled utterance finishing does not hide the controls.
 		this.current = {utterance: msg, text, position: index};
