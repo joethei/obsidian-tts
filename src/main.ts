@@ -319,7 +319,8 @@ export default class TTSPlugin extends Plugin {
 			migrate = true;
 		}
 		for (const languageVoice of this.settings.languageVoices) {
-			if (!this.serviceManager.getServices().some(service => languageVoice.voice.includes(service.id))) {
+			//entries from before multiple services were supported only store the speech synthesis voice name.
+			if (!languageVoice.id) {
 				languageVoice.id = 'speechSynthesis-' + languageVoice.voice;
 				migrate = true;
 			}
@@ -340,7 +341,8 @@ export default class TTSPlugin extends Plugin {
 	getVoice(languageCode: string): string {
 		const filtered = this.settings.languageVoices.filter((lang: LanguageVoiceMap) => lang.language === languageCode);
 		if (filtered.length === 0) return null;
-		return filtered[0].voice;
+		//the id carries the service prefix that findService needs, the voice is only the display name.
+		return filtered[0].id;
 	}
 
 	private findService(voice: string): { service: TTSService, voice: string } | null {
