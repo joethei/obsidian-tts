@@ -104,7 +104,7 @@ export class OpenAI implements TTSService {
 	}
 
 	stop(): void {
-		this.source.stop();
+		this.source?.stop();
 	}
 
 }

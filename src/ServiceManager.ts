@@ -26,10 +26,9 @@ export class ServiceManager {
 	}
 
 	stop() : void {
+		//stop every service, a stuck one may not know that it is still playing.
 		for (const service of this.services) {
-			if(service.isSpeaking() || service.isPaused()) {
-				service.stop();
-			}
+			service.stop();
 		}
 	}
 
