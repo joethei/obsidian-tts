@@ -1,14 +1,17 @@
 import {
-	addIcon, Editor, getFrontMatterInfo, MarkdownFileInfo,
+	addIcon, Editor, EventRef, getFrontMatterInfo, getLinkpath, MarkdownFileInfo,
 	MarkdownPostProcessorContext, MarkdownView, Menu, Notice, Platform,
 	Plugin, setIcon, TAbstractFile, TFile
 } from 'obsidian';
+import {EditorView} from "@codemirror/view";
 import {DEFAULT_SETTINGS, LanguageVoiceMap, TTSSettings, TTSSettingsTab} from "./settings";
 import {registerAPI} from "@vanakat/plugin-api";
 import {detect} from "tinyld";
 import {ServiceManager} from "./ServiceManager";
 import {prepareText} from "./textPreparation";
-import {TTSService} from "./services/TTSService";
+import {SpeakOptions, TTSService} from "./services/TTSService";
+import {alignWords, EditorTarget, HighlightTarget, spokenWordField, SpokenWordHighlighter} from "./highlight";
+import {MarkdownViewTarget} from "./readingViewHighlight";
 
 /**
  * A part of a note that should be read.
@@ -23,6 +26,15 @@ interface SpeakRequest {
 	/** spoken first if the user enabled it, empty to skip */
 	title: string;
 	stripFrontmatter: boolean;
+	/** the view showing source, to highlight the spoken word */
+	view?: MarkdownFileInfo;
+}
+
+/**
+ * Not part of the public API, triggered by the core search plugin.
+ */
+interface SearchResultsMenuWorkspace {
+	on(name: 'search:results-menu', callback: (menu: Menu, view: { dom?: { getFiles?(): TAbstractFile[] } }) => void): EventRef;
 }
 
 function isMarkdownFile(file: TAbstractFile): file is TFile {
@@ -87,6 +99,30 @@ export default class TTSPlugin extends Plugin {
 		});
 
 		this.addCommand({
+			id: 'add-note-to-tts-queue',
+			name: 'Add note to playback queue',
+			icon: 'list-plus',
+			checkCallback: (checking: boolean) => {
+				const info = this.app.workspace.activeEditor;
+				if (!checking)
+					this.play(info);
+				return !!info?.file;
+			}
+		});
+
+		this.addCommand({
+			id: 'add-linked-notes-to-tts-queue',
+			name: 'Add linked notes to playback queue',
+			icon: 'links-going-out',
+			checkCallback: (checking: boolean) => {
+				const file = this.app.workspace.getActiveFile();
+				if (!checking)
+					this.readLinkedNotes(file);
+				return !!file;
+			}
+		});
+
+		this.addCommand({
 			id: 'cancel-tts-playback',
 			name: 'Stop playback',
 			icon: 'stop',
@@ -145,6 +181,8 @@ export default class TTSPlugin extends Plugin {
 		//keep the playback controls in sync, speech engines do not report every state change.
 		this.registerInterval(window.setInterval(() => this.updateStatusbar(), 500));
 
+		this.registerEditorExtension(spokenWordField);
+
 		this.addRibbonIcon("audio-file", "Text to Speech", async (event) => {
 			await this.createMenu(event);
 		});
@@ -181,6 +219,37 @@ export default class TTSPlugin extends Plugin {
 				});
 			}
 		})));
+		this.registerEvent(this.app.workspace.on('files-menu', ((menu, files) => {
+			const notes = files.filter(isMarkdownFile);
+			if (notes.length === 0) return;
+			menu.addItem((item) => {
+				item
+					.setTitle("Read the notes")
+					.setIcon("audio-file")
+					.onClick(async () => {
+						await this.readFiles(notes);
+					});
+			});
+		})));
+		const workspace = this.app.workspace as unknown as SearchResultsMenuWorkspace;
+		this.registerEvent(workspace.on('search:results-menu', (menu, view) => {
+			const getFiles = view?.dom?.getFiles;
+			if (typeof getFiles !== "function") return;
+			menu.addItem((item) => {
+				item
+					.setSection("action")
+					.setTitle("Read search results")
+					.setIcon("audio-file")
+					.onClick(async () => {
+						const notes = getFiles.call(view.dom).filter(isMarkdownFile);
+						if (notes.length === 0) {
+							new Notice("TTS: the search has no notes to read");
+							return;
+						}
+						await this.readFiles(notes);
+					});
+			});
+		}));
 
 		this.registerMarkdownPostProcessor((element, context) => {
 			this.sectionContexts.set(element, context);
@@ -365,7 +434,7 @@ export default class TTSPlugin extends Plugin {
 						.onClick(() => {
 							const source = view.editor.getValue();
 							const from = view.editor.posToOffset({line, ch: 0});
-							this.speak({file, source, from, to: source.length, title: "", stripFrontmatter: !this.settings.speakFrontmatter});
+							this.speak({file, source, from, to: source.length, title: "", stripFrontmatter: !this.settings.speakFrontmatter, view});
 						});
 				});
 			}
@@ -478,13 +547,13 @@ export default class TTSPlugin extends Plugin {
 	/**
 	 * @param explicitLanguage false if the language was detected, so a missing voice for it is not reported.
 	 */
-	async say(text: string, languageCode?: string, explicitLanguage = true): Promise<void> {
+	async say(text: string, languageCode?: string, explicitLanguage = true, options?: SpeakOptions): Promise<void> {
 		const resolved = this.resolveVoice(languageCode, explicitLanguage);
 		if (!resolved) {
-			await this.serviceManager.sayWithVoice(text, this.settings.defaultVoice);
+			await this.serviceManager.sayWithVoice(text, this.settings.defaultVoice, options);
 			return;
 		}
-		await resolved.service.sayWithVoice(text, resolved.voice);
+		await resolved.service.sayWithVoice(text, resolved.voice, options);
 	}
 
 	prepareText(title: string, text: string): string {
@@ -513,7 +582,32 @@ export default class TTSPlugin extends Plugin {
 		//a missing voice is only reported for languages the user set, not for detected ones.
 		const frontmatterLanguage = request.file ? this.getLanguageFromFrontmatter(request.file) : undefined;
 		const language = frontmatterLanguage || this.detectLanguage(text);
-		await this.say(spoken, language, !!frontmatterLanguage);
+		await this.say(spoken, language, !!frontmatterLanguage, this.createHighlighter(request, text, from, spoken));
+	}
+
+	private createHighlighter(request: SpeakRequest, text: string, from: number, spoken: string): SpeakOptions | undefined {
+		if (!this.settings.highlightSpokenWord || !request.view) return undefined;
+		const target = this.createHighlightTarget(request.view);
+		if (!target) return undefined;
+		//the title is only added in front, so align the rest and shift it by the length of the title.
+		const body = prepareText({...this.settings, speakTitle: false}, "", text);
+		const offset = spoken.length - body.length;
+		const mappings = alignWords(body, text).map(mapping => ({...mapping, from: mapping.from + offset, to: mapping.to + offset}));
+		const highlighter = new SpokenWordHighlighter(target, mappings, from, spoken, this.settings.rate);
+		return {
+			onBoundary: (charIndex) => highlighter.onBoundary(charIndex),
+			onEnd: () => highlighter.clear(),
+			onPause: () => highlighter.onPause(),
+			onResume: () => highlighter.onResume(),
+		};
+	}
+
+	private createHighlightTarget(view: MarkdownFileInfo): HighlightTarget | null {
+		if (view instanceof MarkdownView) {
+			return new MarkdownViewTarget(view, this.sectionContexts);
+		}
+		const cm = (view.editor as unknown as { cm?: EditorView } | undefined)?.cm;
+		return cm instanceof EditorView ? new EditorTarget(cm) : null;
 	}
 
 	async play(info: MarkdownFileInfo): Promise<void> {
@@ -531,6 +625,7 @@ export default class TTSPlugin extends Plugin {
 				to: editor.posToOffset(editor.getCursor("to")),
 				title: "",
 				stripFrontmatter: false,
+				view: info,
 			});
 			return;
 		}
@@ -551,6 +646,7 @@ export default class TTSPlugin extends Plugin {
 			to: source.length,
 			title: file.basename,
 			stripFrontmatter: !this.settings.speakFrontmatter,
+			view: info,
 		});
 	}
 
@@ -568,12 +664,40 @@ export default class TTSPlugin extends Plugin {
 			to: source.length,
 			title: "",
 			stripFrontmatter: !this.settings.speakFrontmatter,
+			view: info,
 		});
 	}
 
 	async readFile(file: TFile): Promise<void> {
 		const source = await this.app.vault.cachedRead(file);
 		await this.speak({file, source, from: 0, to: source.length, title: file.basename, stripFrontmatter: !this.settings.speakFrontmatter});
+	}
+
+	/**
+	 * Read notes one after another, they are added to the playback queue.
+	 */
+	async readFiles(files: TFile[]): Promise<void> {
+		new Notice(`TTS: reading ${files.length} ${files.length === 1 ? "note" : "notes"}`);
+		for (const file of files) {
+			await this.readFile(file);
+		}
+	}
+
+	async readLinkedNotes(file: TFile | null): Promise<void> {
+		if (!file) return;
+		const links = this.app.metadataCache.getFileCache(file)?.links ?? [];
+		const notes: TFile[] = [];
+		for (const link of links) {
+			const target = this.app.metadataCache.getFirstLinkpathDest(getLinkpath(link.link), file.path);
+			if (target && isMarkdownFile(target) && target !== file && !notes.includes(target)) {
+				notes.push(target);
+			}
+		}
+		if (notes.length === 0) {
+			new Notice("TTS: this note does not link to other notes");
+			return;
+		}
+		await this.readFiles(notes);
 	}
 
 	getLanguageFromFrontmatter(file: TFile): string | undefined {
